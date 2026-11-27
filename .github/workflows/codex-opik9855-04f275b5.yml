@@ -1,0 +1,224 @@
+name: Opik 9855 exact source verification 04f275b5
+on:
+  push:
+    branches: [codex-ci/opik9855-native04f275b5]
+    paths: [.github/workflows/codex-opik9855-04f275b5.yml]
+permissions:
+  contents: read
+
+jobs:
+  sdk:
+    name: SDK pair (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.12', '3.13']
+    env:
+      OPIK_ENABLE_LITELLM_MODELS_MONITORING: 'False'
+      OPIK_SENTRY_ENABLE: 'False'
+      OPIK_ANALYTICS_ENABLE: 'False'
+      UV_HTTP_TIMEOUT: '30'
+      UV_HTTP_RETRIES: '3'
+      TEST_PYTHON: ${{ matrix.python }}
+      OPIK_BASE_SHA: b3538e86ca8f32e1b73b691ea759033aa53b66ed
+      OPIK_BASE_TREE: 883fa717f6299724aad908ab3af111eb58a6ee06
+      OPIK_CANDIDATE_SHA: d472f7b25a9647b5708a94a7320e0a41cb58b9c1
+      OPIK_CANDIDATE_TREE: d87c355dd8e471a6f5efdfec362f6d5d2d3d8566
+    steps:
+      - name: Check out pinned upstream source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: comet-ml/opik
+          ref: b3538e86ca8f32e1b73b691ea759033aa53b66ed
+          persist-credentials: false
+      - name: Setup supported Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Setup uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          enable-cache: false
+      - name: Verify base source and install the SDK and unit dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git remote get-url origin)" = https://github.com/comet-ml/opik
+          test "$(git rev-parse HEAD)" = "$OPIK_BASE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$OPIK_BASE_TREE"
+          git diff HEAD --exit-code
+          printf 'validation_event %s %s\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          python -V
+          cd sdks/python
+          uv pip install --system .
+          uv pip install --system -r tests/test_requirements.txt -r tests/unit/test_requirements.txt
+          git diff HEAD --exit-code
+      - name: Run matching public SDK test on base and candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/opik-source.diff" <<'OPIK_SOURCE_DIFF'
+          --- a/sdks/python/src/opik/decorator/generator_wrappers.py
+          +++ b/sdks/python/src/opik/decorator/generator_wrappers.py
+          @@ -152,7 +152,7 @@
+           class SyncTrackedGenerator(BaseTrackedGenerator[YieldType]):
+               def __init__(
+                   self,
+          -        generator: Generator[YieldType, None, None],
+          +        generator: Generator[YieldType, None, object],
+                   start_span_arguments: arguments_helpers.StartSpanParameters,
+                   opik_distributed_trace_headers: Optional[DistributedTraceHeadersDict],
+                   track_options: arguments_helpers.TrackOptions,
+          @@ -187,30 +187,32 @@
+                       self._handle_generator_exception_before_raising(exception)
+                       raise
+           
+          -    def close(self) -> None:
+          +    def close(self) -> object:
+                   """Close the underlying generator and end the span.
+           
+                   Mirrors `generator.close()`, so `contextlib.closing` and an explicit close
+                   both end the span of a generator that was not consumed to the end. A failure
+                   during cleanup is recorded on the span rather than lost behind a span that
+          -        claims to have succeeded.
+          +        claims to have succeeded. Return the underlying generator's close result.
+                   """
+          +        close_generator: Callable[[], object] = self._generator.close
+                   try:
+                       # An ended span must not be pushed: popping it would also pop the
+                       # caller's span, which sits beneath it on the context.
+                       if self._created_span_data is None or self._span_finished:
+          -                self._generator.close()
+          +                result = close_generator()
+                       else:
+                           # The generator's `finally` runs here, so it must see its own span
+                           # as current, as it does in `__next__`.
+                           with context_storage.temporary_context(
+                               self._created_span_data, self._created_trace_data
+                           ):
+          -                    self._generator.close()
+          +                    result = close_generator()
+                   except BaseException as exception:
+                       self._handle_generator_exception_before_raising(exception)
+                       raise
+                   self._finalize_if_unfinished()
+          +        return result
+           
+               def _finalize_at_exit(self) -> None:
+                   self.close()
+          OPIK_SOURCE_DIFF
+          cat > "$RUNNER_TEMP/opik-test.diff" <<'OPIK_TEST_DIFF'
+          --- a/sdks/python/tests/unit/decorator/test_tracker_outputs.py
+          +++ b/sdks/python/tests/unit/decorator/test_tracker_outputs.py
+          @@ -739,15 +739,22 @@
+           ):
+               # `close()` is what the interpreter calls on a dropped generator, and what
+               # `contextlib.closing` calls; it must end the span the same way.
+          -    @tracker.track
+               def f(x):
+                   values = ["yielded-1", " yielded-2", " yielded-3"]
+          -        for value in values:
+          -            yield value
+          +        try:
+          +            for value in values:
+          +                yield value
+          +        except GeneratorExit:
+          +            return "cleanup-return"
+           
+          -    generator = f("generator-input")
+          +    bare_generator = f("generator-input")
+          +    next(bare_generator)
+          +    expected_close_result = bare_generator.close()
+          +
+          +    generator = tracker.track(f)("generator-input")
+               next(iter(generator))
+          -    generator.close()
+          +    assert generator.close() == expected_close_result
+          +    assert generator.close() is None
+           
+               tracker.flush_tracker()
+           
+          OPIK_TEST_DIFF
+          testfile=sdks/python/tests/unit/decorator/test_tracker_outputs.py
+          case=test_track__single_generator_function_tracked__closed_explicitly__span_ended_with_what_was_yielded
+          probe=sdks/python/tests/unit/decorator/test_codex_opik9855_validation.py
+          test ! -e "$probe"
+          git apply --check "$RUNNER_TEMP/opik-source.diff" "$RUNNER_TEMP/opik-test.diff"
+          cp "$testfile" "$probe"
+          patch --batch --forward "$probe" < "$RUNNER_TEMP/opik-test.diff"
+          run_probe() {
+            (cd sdks/python && python -m pytest "${probe#sdks/python/}::$case" --color=no -q --tb=short --timeout=120 --timeout-method=thread)
+          }
+          printf 'quality_source comet-ml/opik %s %s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})"
+          set +e
+          run_probe 2>&1 | tee "$RUNNER_TEMP/opik-base.log"
+          base_exit=${PIPESTATUS[0]}
+          set -e
+          printf 'quality_exit %s\n' "$base_exit"
+          if [[ "$TEST_PYTHON" = 3.13 ]]; then
+            test "$base_exit" = 1
+            grep -Fq "assert None == 'cleanup-return'" "$RUNNER_TEMP/opik-base.log"
+            echo 'base returned None instead of the native close value'
+          else
+            test "$base_exit" = 0
+          fi
+          git diff HEAD --exit-code
+          git apply --index "$RUNNER_TEMP/opik-source.diff" "$RUNNER_TEMP/opik-test.diff"
+          tree="$(git write-tree)"
+          test "$tree" = "$OPIK_CANDIDATE_TREE"
+          export GIT_AUTHOR_NAME='Codex validation'
+          export GIT_COMMITTER_NAME='Codex validation'
+          export GIT_AUTHOR_EMAIL='codex-validation@users.noreply.github.com'
+          export GIT_COMMITTER_EMAIL='codex-validation@users.noreply.github.com'
+          export GIT_AUTHOR_DATE='2026-11-27T18:33:00Z'
+          export GIT_COMMITTER_DATE='2026-11-27T18:33:00Z'
+          candidate="$(printf '%s\n' 'ci: validate Opik #9855 source projection' | git commit-tree "$tree" -p "$OPIK_BASE_SHA")"
+          test "$candidate" = "$OPIK_CANDIDATE_SHA"
+          git switch --detach "$candidate"
+          test "$(git rev-parse HEAD)" = "$OPIK_CANDIDATE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$OPIK_CANDIDATE_TREE"
+          cmp "$testfile" "$probe"
+          git diff HEAD --exit-code
+          (cd sdks/python && uv pip install --system --reinstall --no-deps .)
+          git diff HEAD --exit-code
+          printf 'quality_source comet-ml/opik %s %s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})"
+          set +e
+          run_probe
+          candidate_exit=$?
+          set -e
+          printf 'quality_exit %s\n' "$candidate_exit"
+          test "$candidate_exit" = 0
+          rm -- "$probe"
+          git diff HEAD --exit-code
+      - name: Run repository SDK unit command on candidate
+        working-directory: sdks/python
+        run: python -m pytest -q tests/unit --timeout=120 --timeout-method=thread
+      - name: Run pinned SDK lint, formatting and mypy hooks
+        if: matrix.python == '3.13'
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv pip install --system pre-commit
+          pre-commit run ruff --files sdks/python/src/opik/decorator/generator_wrappers.py sdks/python/tests/unit/decorator/test_tracker_outputs.py
+          pre-commit run ruff-format --files sdks/python/src/opik/decorator/generator_wrappers.py sdks/python/tests/unit/decorator/test_tracker_outputs.py
+          pre-commit run mypy --files sdks/python/src/opik/decorator/generator_wrappers.py sdks/python/tests/unit/decorator/test_tracker_outputs.py
+      - name: Verify tracked checkout integrity
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -d .git ]]; then
+            actual_sha="$(git rev-parse HEAD)"
+            actual_tree="$(git rev-parse HEAD^{tree})"
+            printf 'tracked source %s %s\n' "$actual_sha" "$actual_tree"
+            if [[ "$actual_sha" = "$OPIK_BASE_SHA" ]]; then
+              test "$actual_tree" = "$OPIK_BASE_TREE"
+            else
+              test "$actual_sha" = "$OPIK_CANDIDATE_SHA"
+              test "$actual_tree" = "$OPIK_CANDIDATE_TREE"
+            fi
+            git diff HEAD --exit-code
+            test -z "$(git status --porcelain --untracked-files=no)"
+          fi
